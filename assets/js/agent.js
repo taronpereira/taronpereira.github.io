@@ -185,29 +185,44 @@ export function initAgent({ lenis } = {}) {
     const sx = pos.x, sy = pos.y;
     const dx = tx - sx, dy = ty - sy;
     const dist = Math.hypot(dx, dy) || 1;
-    // control point lifted perpendicular to the path, always "upwards" on screen
-    let nx = -dy / dist, ny = dx / dist;
-    if (ny > 0) { nx = -nx; ny = -ny; }
-    const lift = Math.max(90, Math.min(260, dist * 0.45));
-    const cx = (sx + tx) / 2 + nx * lift, cy = (sy + ty) / 2 + ny * lift;
-    const angleAt = (t) => {
-      const ddx = 2 * (1 - t) * (cx - sx) + 2 * t * (tx - cx);
-      const ddy = 2 * (1 - t) * (cy - sy) + 2 * t * (ty - cy);
-      return (Math.atan2(ddy, ddx) * 180) / Math.PI;
+
+    // The flight path IS a media response curve (Hill saturation):
+    // steep early gains that flatten out as it approaches the target — diminishing returns.
+    const S = 2.2, K = 0.32;
+    const hill = (u) => (Math.pow(u, S) * (1 + Math.pow(K, S))) / (Math.pow(u, S) + Math.pow(K, S)); // h(0)=0, h(1)=1
+    const charted = Math.abs(dx) > dist * 0.35; // wide enough to read as a chart (x = spend, y = response)
+    let at;
+    if (charted) {
+      at = (u) => ({ x: sx + dx * u, y: sy + dy * hill(u) });
+    } else {
+      // near-vertical hops: same curve, laid along the chord as an S-shaped bulge
+      const nx = -dy / dist, ny = dx / dist, amp = Math.min(160, dist * 0.35);
+      at = (u) => { const o = (hill(u) - u) * amp; return { x: sx + dx * u + nx * o, y: sy + dy * u + ny * o }; };
+    }
+    const N = 90;
+    const pts = Array.from({ length: N + 1 }, (_, i) => at(i / N));
+    const angleAt = (u) => {
+      const a = at(Math.max(0, u - 0.004)), b = at(Math.min(1, u + 0.004));
+      return (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
     };
 
-    await toJet(angleAt(0));
-    const dur = Math.min(1.9, Math.max(0.85, 0.55 + dist / 1100));
-    const s = { t: 0 };
-    let lastA = angleAt(0);
+    // sketch the chart while Aero transforms
+    plot = { pts, charted, sx, sy, tx, ty, dx, dy, drawn: 0, traced: 0, alpha: 1 };
+    loop();
+    gsap.to(plot, { drawn: 1, duration: 0.55, ease: 'power2.out' });
+    await toJet(angleAt(0.002));
+
+    const dur = Math.min(2.1, Math.max(1, 0.7 + dist / 1000));
+    const s = { u: 0 };
+    let lastA = angleAt(0.002);
     await new Promise((res) => {
       gsap.to(s, {
-        t: 1, duration: dur, ease: 'power2.inOut',
+        u: 1, duration: dur, ease: 'power1.inOut',
         onUpdate: () => {
-          const t = s.t, u = 1 - t;
-          pos.x = u * u * sx + 2 * u * t * cx + t * t * tx;
-          pos.y = u * u * sy + 2 * u * t * cy + t * t * ty;
-          const a = angleAt(t);
+          const p = at(s.u);
+          pos.x = p.x; pos.y = p.y;
+          plot.traced = s.u;
+          const a = angleAt(Math.min(0.996, Math.max(0.004, s.u)));
           const bank = Math.max(-1, Math.min(1, (a - lastA) * 0.4));
           lastA = a;
           gsap.set(el, { x: pos.x, y: pos.y });
@@ -219,7 +234,75 @@ export function initAgent({ lenis } = {}) {
       });
     });
     gsap.set(craft, { scaleY: 1 });
+    const done = plot;
+    gsap.to(done, { alpha: 0, duration: 1.4, delay: 0.5, ease: 'power2.in', onComplete: () => { if (plot === done) plot = null; } });
     await toRobot();
+  }
+
+  /* ---------- Response-curve overlay ---------- */
+  let plot = null;
+  function drawPlot() {
+    const P = plot;
+    if (!P || P.alpha <= 0) return;
+    const { pts, charted, sx, sy, tx, ty } = P;
+    const n = pts.length - 1;
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = P.alpha;
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.lineCap = 'round';
+
+    if (charted) {
+      const ex = tx + Math.sign(P.dx || 1) * 34, ey = ty - Math.sign(P.dy || 1) * 34;
+      const ax = sx + (ex - sx) * P.drawn, ay = sy + (ey - sy) * P.drawn;
+      // axes from the take-off point
+      ctx.strokeStyle = 'rgba(238,236,230,0.35)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ax, sy); ctx.moveTo(sx, sy); ctx.lineTo(sx, ay); ctx.stroke();
+      // saturation ceiling at the target's level
+      ctx.setLineDash([3, 6]); ctx.strokeStyle = 'rgba(255,184,77,0.45)';
+      ctx.beginPath(); ctx.moveTo(sx, ty); ctx.lineTo(sx + (ex - sx) * P.drawn, ty); ctx.stroke();
+      ctx.setLineDash([]);
+      if (P.drawn > 0.6) {
+        ctx.globalAlpha = P.alpha * Math.min(1, (P.drawn - 0.6) / 0.3);
+        ctx.fillStyle = 'rgba(139,143,156,1)';
+        ctx.textAlign = P.dx > 0 ? 'right' : 'left';
+        ctx.fillText(P.dx > 0 ? 'SPEND →' : '← SPEND', ex, sy + (P.dy < 0 ? 16 : -8));
+        ctx.textAlign = P.dx > 0 ? 'left' : 'right';
+        ctx.fillText(P.dy < 0 ? '↑ RESPONSE' : '↓ RESPONSE', sx + (P.dx > 0 ? 8 : -8), ey + (P.dy < 0 ? 4 : 0));
+        ctx.fillStyle = 'rgba(255,184,77,0.85)';
+        ctx.textAlign = P.dx > 0 ? 'right' : 'left';
+        ctx.fillText('SATURATION', tx - Math.sign(P.dx) * 30, ty + (P.dy < 0 ? -8 : 16));
+        ctx.globalAlpha = P.alpha;
+      }
+    }
+
+    // dashed preview of the whole curve
+    const k = Math.round(n * P.drawn);
+    ctx.setLineDash([4, 7]); ctx.strokeStyle = 'rgba(238,236,230,0.4)'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let i = 0; i <= k; i++) i ? ctx.lineTo(pts[i].x, pts[i].y) : ctx.moveTo(pts[i].x, pts[i].y);
+    ctx.stroke(); ctx.setLineDash([]);
+
+    // the flown part glows in the brand gradient
+    const m = Math.round(n * P.traced);
+    if (m > 1) {
+      const g = ctx.createLinearGradient(pts[0].x, pts[0].y, pts[n].x, pts[n].y);
+      g.addColorStop(0, '#3fe6c5'); g.addColorStop(0.55, '#8b6bff'); g.addColorStop(1, '#ffb84d');
+      ctx.strokeStyle = g; ctx.lineWidth = 2.6; ctx.shadowColor = 'rgba(63,230,197,0.7)'; ctx.shadowBlur = 14;
+      ctx.beginPath();
+      for (let i = 0; i <= m; i++) i ? ctx.lineTo(pts[i].x, pts[i].y) : ctx.moveTo(pts[i].x, pts[i].y);
+      ctx.stroke(); ctx.shadowBlur = 0;
+    }
+
+    // target marker
+    if (P.drawn > 0.3) {
+      const pulse = 6 + Math.sin(performance.now() / 160) * 2;
+      ctx.strokeStyle = 'rgba(255,184,77,0.9)'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(tx, ty, pulse + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#ffb84d';
+      ctx.beginPath(); ctx.arc(tx, ty, 3, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
   }
 
   /* ---------- Trail particles ---------- */
@@ -260,6 +343,7 @@ export function initAgent({ lenis } = {}) {
     looping = true;
     const step = () => {
       ctx.clearRect(0, 0, innerWidth, innerHeight);
+      drawPlot();
       ctx.globalCompositeOperation = 'lighter';
       parts = parts.filter((p) => (p.life -= p.decay) > 0);
       for (const p of parts) {
@@ -270,7 +354,7 @@ export function initAgent({ lenis } = {}) {
         ctx.fillStyle = g;
         ctx.beginPath(); ctx.arc(p.x, p.y, p.size * 2.2, 0, Math.PI * 2); ctx.fill();
       }
-      if (parts.length) requestAnimationFrame(step);
+      if (parts.length || plot) requestAnimationFrame(step);
       else { ctx.clearRect(0, 0, innerWidth, innerHeight); looping = false; }
     };
     requestAnimationFrame(step);
