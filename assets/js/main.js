@@ -1,9 +1,10 @@
 import { createScene } from './scene.js';
+import { initAgent } from './agent.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const root = document.documentElement;
-const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+// Effects run on every device by design (incl. Windows with "animation effects" off).
 const fine = window.matchMedia('(pointer: fine)').matches;
 const hasGsap = typeof window.gsap !== 'undefined' && typeof window.ScrollTrigger !== 'undefined';
 
@@ -59,7 +60,7 @@ try {
 /* ------------------------------------------------------------------ */
 let lenis = null;
 let scrollVel = 0;
-if (!reduced && typeof window.Lenis !== 'undefined') {
+if (typeof window.Lenis !== 'undefined') {
   lenis = new window.Lenis({ lerp: 0.085, wheelMultiplier: 1, smoothWheel: true });
   lenis.stop();
   lenis.on('scroll', (e) => {
@@ -77,6 +78,7 @@ if (hasGsap) {
     scrollVel *= 0.9;
   });
   gsap.ticker.lagSmoothing(0);
+  ScrollTrigger.config({ ignoreMobileResize: true });
 } else {
   const loop = (t) => {
     lenis && lenis.raf(t);
@@ -87,6 +89,12 @@ if (hasGsap) {
 }
 
 window.addEventListener('resize', () => { scene && scene.resize(); });
+
+// Aero, the tour agent
+let agent = null;
+if (hasGsap) {
+  try { agent = initAgent({ lenis }); } catch (e) { console.warn('agent failed', e); }
+}
 
 // in-page anchors
 $$('a[href^="#"]').forEach((a) => {
@@ -106,7 +114,7 @@ $$('a[href^="#"]').forEach((a) => {
 /* ------------------------------------------------------------------ */
 const countEl = $('#loaderCount');
 const barEl = $('#loaderBar');
-const LOAD_MS = reduced ? 300 : 1900;
+const LOAD_MS = 1900;
 const t0 = performance.now();
 function loadStep(now) {
   const p = Math.min((now - t0) / LOAD_MS, 1);
@@ -127,7 +135,8 @@ function intro() {
     .from('.hero__serif', { opacity: 0, y: 20, duration: 1, ease: 'expo.out' }, '-=0.8')
     .to('.hero .reveal-up', { opacity: 1, y: 0, duration: 1, ease: 'expo.out', stagger: 0.1 }, '-=1')
     .from('.hero__scroll', { scale: 0, duration: 1, ease: 'back.out(2)' }, '-=0.8')
-    .from('.nav > *', { y: -30, opacity: 0, duration: 0.9, ease: 'expo.out', stagger: 0.08 }, '-=1');
+    .from('.nav > *', { y: -30, opacity: 0, duration: 0.9, ease: 'expo.out', stagger: 0.08 }, '-=1')
+    .add(() => agent && agent.arrive(), '-=0.2');
 }
 
 /* ------------------------------------------------------------------ */
@@ -174,7 +183,7 @@ if (hasGsap) {
     const o = { v: 0 };
     gsap.to(o, {
       v: to, duration: 2.2, ease: 'power3.out',
-      scrollTrigger: { trigger: el, start: 'top 90%' },
+      scrollTrigger: { trigger: '.stats', start: 'top 95%' },
       onUpdate: () => { el.textContent = Math.round(o.v); },
     });
   });
@@ -195,7 +204,7 @@ if (hasGsap) {
 
   // journey: horizontal pinned scroll (desktop only)
   const mm = gsap.matchMedia();
-  mm.add('(min-width: 901px)', () => {
+  mm.add('all', () => {
     const track = $('#journeyTrack');
     const roles = $$('.role', track);
     const bigYear = $('#bigYear');
@@ -230,9 +239,6 @@ if (hasGsap) {
     });
     gsap.set(track, { transformPerspective: 1600 });
     return () => gsap.set(track, { x: 0 });
-  });
-  mm.add('(max-width: 900px)', () => {
-    $$('.role').forEach((r) => gsap.from(r, { y: 60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: r, start: 'top 90%' } }));
   });
 
   // lab panel
@@ -334,6 +340,74 @@ if (fine) {
       el.style.transform = '';
     });
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Touch devices: gyroscope parallax + touch tilt                      */
+/* ------------------------------------------------------------------ */
+if (!fine) {
+  const tiltEls = $$('.tilt');
+  const applyTilt = (el, px, py) => {
+    el.style.setProperty('--mx', px * 100 + '%');
+    el.style.setProperty('--my', py * 100 + '%');
+    el.style.transform = `perspective(900px) rotateX(${(0.5 - py) * 12}deg) rotateY(${(px - 0.5) * 14}deg)`;
+  };
+  // touching a card tilts it toward the finger and lights it up
+  tiltEls.forEach((el) => {
+    const move = (e) => {
+      const b = el.getBoundingClientRect();
+      el.style.transition = 'transform .15s ease-out';
+      el.classList.add('is-touch');
+      applyTilt(el, (e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height);
+    };
+    el.addEventListener('pointerdown', move);
+    el.addEventListener('pointermove', move);
+    const reset = () => {
+      el.style.transition = 'transform .9s cubic-bezier(.22,1,.36,1)';
+      el.style.transform = '';
+      el.classList.remove('is-touch');
+    };
+    el.addEventListener('pointerup', reset);
+    el.addEventListener('pointercancel', reset);
+  });
+
+  // tilting the phone steers the particle field and gently tilts cards on screen
+  let base = null;
+  const onOrient = (e) => {
+    if (e.beta == null || e.gamma == null) return;
+    if (!base) base = { b: e.beta, g: e.gamma };
+    const nx = Math.max(-1, Math.min(1, (e.gamma - base.g) / 25));
+    const ny = Math.max(-1, Math.min(1, (e.beta - base.b) / 25));
+    scene && scene.onMouse(nx, ny);
+    tiltEls.forEach((el) => {
+      if (el.classList.contains('is-touch')) return;
+      const r = el.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > innerHeight) return;
+      el.style.transition = 'transform .3s ease-out';
+      applyTilt(el, 0.5 + nx * 0.5, 0.5 + ny * 0.5);
+    });
+  };
+  const startGyro = () => window.addEventListener('deviceorientation', onOrient, { passive: true });
+  const DOE = window.DeviceOrientationEvent;
+  if (DOE && typeof DOE.requestPermission === 'function') {
+    // iOS only shares motion data after a user gesture
+    window.addEventListener('touchend', () => {
+      DOE.requestPermission().then((r) => { if (r === 'granted') startGyro(); }).catch(() => {});
+    }, { once: true });
+  } else if (DOE) {
+    startGyro();
+  }
+
+  // with no cursor, let the particle field drift on its own until the gyro kicks in
+  if (scene) {
+    let t = 0;
+    const drift = () => {
+      t += 0.004;
+      if (!base) scene.onMouse(Math.sin(t) * 0.5, Math.cos(t * 0.7) * 0.3);
+      requestAnimationFrame(drift);
+    };
+    drift();
+  }
 }
 
 /* ------------------------------------------------------------------ */
